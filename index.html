@@ -3624,22 +3624,21 @@ function saveFirm(){
   toast('Firm details saved','good');
 }
 /* ============================================================
-   NEON CLOUD STORAGE (no login, credentials in code)
+   NEON CLOUD STORAGE  —  ONLY LINE 3629 NEEDS YOUR CONNECTION STRING
    ============================================================ */
-var NEON_CONN  = 'postgresql://neondb_owner:npg_mLdB6QcKUlF4@ep-patient-sunset-bo0d0nul-pooler.c-11.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require'; // <-- paste your Neon connection string here
-var NEON_TABLE = 'kem_store'; // table created in Neon SQL Editor (see NEON_SETUP.md)
+var NEON_CONN   = 'postgresql://neondb_owner:npg_mLdB6QcKUlF4@ep-patient-sunset-bo0d0nul-pooler.c-11.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require';
+var NEON_TABLE  = 'kem_store';
 var NEON_ROW_ID = 'main';
 
 function neonReady(){
   return NEON_CONN && NEON_CONN.indexOf('YOUR_USER') < 0 && /^postgres(ql)?:\/\//i.test(NEON_CONN);
 }
 function neonEndpoint(){
-  // from postgresql://user:pass@HOST/dbname... -> https://HOST/sql
   var m = NEON_CONN.match(/^postgres(?:ql)?:\/\/[^@]*@([^\/?]+)/i);
   return m ? 'https://' + m[1] + '/sql' : '';
 }
 function neonQuery(query, params){
-  if (!neonReady()) return Promise.reject(new Error('Neon connection string not set in code'));
+  if (!neonReady()) return Promise.resolve(null);
   return fetch(neonEndpoint(), {
     method: 'POST',
     headers: {
@@ -3651,14 +3650,8 @@ function neonQuery(query, params){
     body: JSON.stringify({query: query, params: params || []})
   }).then(function(r){
     return r.text().then(function(t){
-      var j = {};
-      try { j = JSON.parse(t); } catch(e){ j = {message: t || ('HTTP ' + r.status)}; }
-      if (!r.ok) {
-        var err = new Error(j.message || ('HTTP ' + r.status));
-        err.status = r.status; err.code = j.code || '';
-        throw err;
-      }
-      return j;
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      try { return JSON.parse(t); } catch(e){ throw new Error('Bad response'); }
     });
   });
 }
@@ -3668,88 +3661,65 @@ function syncBadge(text, cls){
   if (pill) { pill.textContent = text; pill.className = 'pill ' + (cls || ''); }
   if (txt) txt.textContent = 'Sync: ' + text.toLowerCase();
 }
-function neonLoadCloud(){
-  if (!neonReady()) { syncBadge('Not configured','warn'); return Promise.resolve(); }
-  syncBadge('Loading…','info');
-  return neonQuery('SELECT payload FROM ' + NEON_TABLE + ' WHERE id = $1', [NEON_ROW_ID])
-    .then(function(j){
-      var payload = j.rows && j.rows[0] && j.rows[0][0];
-      if (payload) {
-        try {
-          db = normData(JSON.parse(payload));
-          save(true);
-          renderAll();
-        } catch(e){ throw new Error('Saved cloud data is corrupted'); }
-        syncBadge('Cloud synced','ok');
-        return db;
-      }
-      return neonPushCloud(true);
-    }).catch(function(err){
-      syncBadge('Offline','warn');
-      throw err;
-    });
+function neonEnvelope(){
+  return JSON.stringify({v: 2, data: db, draft: collectDraft(), ts: Date.now()});
 }
-function neonPushCloud(silent){
-  if (!neonReady()) { syncBadge('Not configured','warn'); return Promise.resolve(); }
-  var payload = JSON.stringify(db);
-  if (payload.length > 10000000) {
-    syncBadge('Too big','bad');
-    if (!silent) toast('Data too large — reduce backups/history','bad');
-    return Promise.resolve();
-  }
+function neonPushCloud(){
+  if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }
+  if (!neonReady()) { syncBadge('Local only','info'); return Promise.resolve(); }
   syncBadge('Saving…','info');
   return neonQuery(
     'INSERT INTO ' + NEON_TABLE + ' (id, payload) VALUES ($1, $2) '
     + 'ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()',
-    [NEON_ROW_ID, payload]
+    [NEON_ROW_ID, neonEnvelope()]
   ).then(function(){ syncBadge('Cloud synced','ok'); })
-   .catch(function(err){
-      syncBadge('Offline','warn');
-      if (!silent) toast('Cloud save failed (saved locally): ' + err.message + ' [' + neonEndpoint() + ']', 'bad');
-      throw err;
-   });
+   .catch(function(){ syncBadge('Offline','warn'); });
+}
+function neonLoadCloud(){
+  if (!neonReady()) { syncBadge('Local only','info'); return Promise.resolve(); }
+  syncBadge('Loading…','info');
+  return neonQuery('SELECT payload FROM ' + NEON_TABLE + ' WHERE id = $1', [NEON_ROW_ID])
+    .then(function(j){
+      var raw = j && j.rows && j.rows[0] && j.rows[0][0];
+      if (!raw) { neonPushCloud(); return; }
+      var obj;
+      try { obj = JSON.parse(raw); } catch(e){ return; }
+      var cloudData = (obj && obj.v === 2 && obj.data) ? obj.data : obj;
+      db = normData(cloudData);
+      save(true);
+      var cloudDraft = (obj && obj.v === 2) ? obj.draft : null;
+      var localDraft = readLocalDraft();
+      restoreDraft((cloudDraft && localDraft && localDraft.ts > cloudDraft.ts) ? localDraft : (cloudDraft || localDraft));
+      renderAll();
+      syncBadge('Cloud synced','ok');
+    }).catch(function(){ syncBadge('Offline','warn'); });
 }
 function scheduleSync(){
   if (!neonReady()) return;
   if (syncTimer) clearTimeout(syncTimer);
-  syncTimer = setTimeout(function(){ neonPushCloud(true).catch(function(){}); }, 800);
+  syncTimer = setTimeout(function(){ neonPushCloud(); }, 250);
 }
 function manualSync(){ neonSyncNow(); }
 function neonSyncNow(){
-  if (!neonReady()) { toast('Set Neon connection string in the code first','warn'); return; }
-  neonPushCloud(false)
-    .then(function(){ toast('Synced to Neon','good'); })
-    .catch(function(){ /* error toast already shown by neonPushCloud */ });
+  if (!neonReady()) { syncBadge('Local only','info'); return; }
+  neonPushCloud();
+}
+function neonPullNow(){
+  if (!neonReady()) { syncBadge('Local only','info'); return; }
+  if (confirm('Load data from Neon? This replaces the data on this device.')) neonLoadCloud();
 }
 function neonTest(){
   var out = document.getElementById('syncTestResult');
-  if (!neonReady()) { if (out) out.textContent = 'Set Neon connection string in code first'; return; }
-  if (out) out.textContent = 'Testing ' + neonEndpoint() + ' …';
+  if (!neonReady()) { if (out) out.textContent = 'Paste your Neon connection string in the code first'; return; }
+  if (out) { out.textContent = 'Checking ' + neonEndpoint() + ' …'; out.style.color = ''; }
   neonQuery('SELECT 1 AS ok', [])
-    .then(function(j){
-      if (out) { out.textContent = '✓ Connected to ' + neonEndpoint(); out.style.color = '#15803d'; }
-      toast('Neon connection OK','good');
-    })
-    .catch(function(err){
-      if (out) { out.textContent = '✕ ' + err.message + ' (' + neonEndpoint() + ')'; out.style.color = '#b3261e'; }
-      toast('Neon test failed: ' + err.message,'bad');
-    });
-}
-function neonPullNow(){
-  if (!neonReady()) { toast('Set Neon connection string in the code first','warn'); return; }
-  if (!confirm('Load data from Neon? This replaces the data on this device.')) return;
-  neonLoadCloud().then(function(){ toast('Loaded from cloud','good'); })
-    .catch(function(err){ toast('Cloud unavailable: ' + err.message,'bad'); });
+    .then(function(){ if (out) { out.textContent = '✓ Connected'; out.style.color = '#15803d'; } syncBadge('Cloud synced','ok'); })
+    .catch(function(){ if (out) { out.textContent = 'Offline — will sync when connected'; out.style.color = ''; } syncBadge('Offline','warn'); });
 }
 function openSync(){ goTab('settings'); }
 function bootApp(){
-  var inf = document.getElementById('awInfo');
-  if (inf) inf.textContent = neonReady() ? neonEndpoint() : 'Not configured';
-  if (neonReady()) {
-    neonLoadCloud().catch(function(){ /* stay offline with local data */ });
-  } else {
-    syncBadge('Not configured','warn');
-  }
+  if (neonReady()) neonLoadCloud();
+  else syncBadge('Local only','info');
 }
 
 /* ============================================================
@@ -4382,88 +4352,69 @@ function updateRoleUI(){
 }
 
 /* ============================================================
-   AUTO-SAVE DRAFT (protects in-progress form entry)
+   AUTO-SAVE DRAFT (every field, every cart, every tab)
    ============================================================ */
-var DRAFT_KEY = 'khan_billing_draft_v1';
-var _draftTimer = null;
+var DRAFT_KEY = 'kem_v3_draft';
 function _draftFieldSkip(id){
-  // skip volatile / computed / file fields
   return !id || id === 'fileInput' || id === 'syncTestResult' || id === 'syncTest2';
 }
-function saveDraftNow(){
+function collectDraft(){
+  var fields = {};
   try {
-    var fields = {};
     document.querySelectorAll('input[id],select[id],textarea[id]').forEach(function(el){
-      if (_draftFieldSkip(el.id)) return;
-      if (el.type === 'file') return;
-      if (el.type === 'checkbox' || el.type === 'radio') {
-        fields[el.id] = {t: el.type, v: !!el.checked};
-      } else {
-        fields[el.id] = {t: 'v', v: el.value};
-      }
+      if (_draftFieldSkip(el.id) || el.type === 'file') return;
+      fields[el.id] = (el.type === 'checkbox' || el.type === 'radio') ? {t:el.type, v:!!el.checked} : {t:'v', v:el.value};
     });
-    var draft = {
-      v: 1,
-      ts: Date.now(),
-      tab: (typeof activeTab !== 'undefined' ? activeTab : ''),
-      fields: fields,
-      cart: (typeof cart !== 'undefined' ? cart : []),
-      purLines: (typeof purLines !== 'undefined' ? purLines : []),
-      kitDraft: (typeof kitDraft !== 'undefined' ? kitDraft : [])
-    };
-    localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
-  } catch(e) {
-    // storage full or unavailable - ignore silently
-  }
+  } catch(e){}
+  var panel = document.querySelector('.panel:not([hidden])');
+  return {
+    v: 2, ts: Date.now(),
+    tab: panel ? String(panel.id).replace(/^tab-/, '') : '',
+    fields: fields,
+    cart: (typeof cart !== 'undefined' ? cart : []),
+    purCart: (typeof purCart !== 'undefined' ? purCart : []),
+    kitDraft: (typeof kitDraft !== 'undefined' ? kitDraft : [])
+  };
 }
-function saveDraft(){ clearTimeout(_draftTimer); _draftTimer = setTimeout(saveDraftNow, 400); }
-function restoreDraft(){
+function readLocalDraft(){
   try {
     var raw = localStorage.getItem(DRAFT_KEY);
-    if (!raw) return;
-    var draft = JSON.parse(raw);
+    return raw ? JSON.parse(raw) : null;
+  } catch(e){ return null; }
+}
+function saveDraftNow(){
+  var draft = collectDraft();
+  try { localStorage.setItem(DRAFT_KEY, JSON.stringify(draft)); } catch(e){}
+  return draft;
+}
+function restoreDraft(source){
+  try {
+    var draft = source || readLocalDraft();
     if (!draft || !draft.fields) return;
-
-    // restore in-memory working arrays first
-    if (Array.isArray(draft.cart)) { cart = draft.cart; }
-    if (Array.isArray(draft.purLines)) { purLines = draft.purLines; }
-    if (Array.isArray(draft.kitDraft)) { kitDraft = draft.kitDraft; }
-
-    // restore fields (only if element exists)
+    if (Array.isArray(draft.cart)) cart = draft.cart;
+    if (Array.isArray(draft.purCart)) purCart = draft.purCart;
+    if (Array.isArray(draft.kitDraft)) kitDraft = draft.kitDraft;
     Object.keys(draft.fields).forEach(function(id){
       var el = document.getElementById(id);
-      if (!el) return;
-      if (_draftFieldSkip(id)) return;
-      if (el.type === 'file') return;
+      if (!el || _draftFieldSkip(id) || el.type === 'file') return;
       var rec = draft.fields[id];
       if (!rec) return;
-      if (el.type === 'checkbox' || el.type === 'radio') {
-        el.checked = !!rec.v;
-      } else {
-        // for selects, only set if option exists (or it's a free input)
-        if (el.tagName === 'SELECT') {
-          var has = Array.prototype.some.call(el.options, function(o){ return o.value === rec.v; });
-          if (has || rec.v === '') el.value = rec.v;
-        } else {
-          el.value = rec.v;
-        }
-      }
+      if (el.type === 'checkbox' || el.type === 'radio') el.checked = !!rec.v;
+      else if (el.tagName === 'SELECT') {
+        var has = Array.prototype.some.call(el.options, function(o){ return o.value === rec.v; });
+        if (has || rec.v === '') el.value = rec.v;
+      } else el.value = rec.v;
     });
-
-    // re-render derived UI
-    try { if (typeof renderCart === 'function') renderCart(); } catch(e){}
-    try { if (typeof renderPurCart === 'function') renderPurCart(); } catch(e){}
-    try { if (typeof renderKitDraft === 'function' && document.getElementById('kitCompBody')) renderKitDraft(); } catch(e){}
-    try { if (typeof toggleBrandCustom === 'function') { toggleBrandCustom('i', {noFocus:true}); toggleBrandCustom('em', {noFocus:true}); } } catch(e){}
-    try { if (typeof renderSearch === 'function') renderSearch(); } catch(e){}
-
-    // restore tab last (so panels are visible)
-    if (draft.tab && typeof goTab === 'function') {
-      try { goTab(draft.tab); } catch(e){}
-    }
-  } catch(e) {
-    console.warn('Draft restore failed', e);
-  }
+    try { renderCart(); } catch(e){}
+    try { renderPurCart(); } catch(e){}
+    try { if (document.getElementById('kitCompBody')) renderKitDraft(); } catch(e){}
+    try { toggleBrandCustom('i', {noFocus:true}); toggleBrandCustom('em', {noFocus:true}); } catch(e){}
+    if (draft.tab && typeof goTab === 'function') { try { goTab(draft.tab); } catch(e){} }
+  } catch(e){}
+}
+function saveDraft(){
+  saveDraftNow();
+  scheduleSync();
 }
 function clearDraft(){
   try { localStorage.removeItem(DRAFT_KEY); } catch(e){}
@@ -4483,11 +4434,9 @@ document.addEventListener('keydown', function(e){
 });
 document.addEventListener('input', function(e){ saveDraft(); });
 document.addEventListener('change', function(e){ saveDraft(); });
-// capture cart/button-driven changes too
 document.addEventListener('click', function(e){
   var t = e.target;
-  if (!t) return;
-  if (t.closest('button') || t.closest('.navbtn') || t.closest('[onclick]')) saveDraft();
+  if (t && (t.closest('button') || t.closest('.navbtn') || t.closest('[onclick]'))) saveDraft();
 });
 window.addEventListener('beforeunload', function(){ saveDraftNow(); });
 document.addEventListener('visibilitychange', function(){ if (document.visibilityState === 'hidden') saveDraftNow(); });
@@ -4503,9 +4452,9 @@ window.addEventListener('pagehide', function(){ saveDraftNow(); });
   document.getElementById('repTo').value = today();
   syncIgst();
   renderAll();
+  restoreDraft();
   renderChat();
   bootApp();
-  syncBadge('Ready','info');
   // show last auto-save hint once if a draft was restored
   try {
     var _d = JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');
