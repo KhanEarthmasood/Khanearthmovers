@@ -898,10 +898,10 @@ table.tbl{width:100%;border-collapse:collapse;font-size:12.4px}
           <button class="btn ghost sm" onclick="goTab('brands')">Open Brands tab</button>
         </div>
         <div class="card">
-          <div class="card-h"><h3>Appwrite cloud</h3><span class="hint" id="awInfo">Connected</span></div>
+          <div class="card-h"><h3>Neon cloud</h3><span class="hint" id="awInfo">Connected</span></div>
           <div class="inline">
-            <button class="btn green sm" onclick="awSyncNow()">Sync now</button>
-            <button class="btn ghost sm" onclick="awPullNow()">Load from cloud</button>
+            <button class="btn green sm" onclick="neonSyncNow()">Sync now</button>
+            <button class="btn ghost sm" onclick="neonPullNow()">Load from cloud</button>
             <span class="muted" id="syncTestResult" style="font-size:12px"></span>
           </div>
         </div>
@@ -3518,7 +3518,7 @@ function fillSettings(){
   document.getElementById('fPan').value = f.pan || '';
   document.getElementById('fUpi').value = f.upi || '';
   var awInf = document.getElementById('awInfo');
-  if (awInf) awInf.textContent = awReady() ? awBase() : 'Not configured';
+  if (awInf) awInf.textContent = neonReady() ? neonEndpoint() : 'Not configured';
 }
 function renderBrands(){
   var host = document.getElementById('brandList');
@@ -3623,32 +3623,31 @@ function saveFirm(){
   toast('Firm details saved','good');
 }
 /* ============================================================
-   APPWRITE CLOUD STORAGE (no login, credentials in code)
+   NEON CLOUD STORAGE (no login, credentials in code)
    ============================================================ */
-var AW_ENDPOINT = 'https://sgp.cloud.appwrite.io/v1'; // <-- your Appwrite API Endpoint (Project settings)
-var AW_PROJECT  = '6b37d205001539271dcf';                   // <-- your Project ID (address bar / Project settings)
-var AW_DATABASE = '6b37d40b00132ae881c6';                  // <-- your Database ID (e.g. "Production TablesDB" copy ID)
-var AW_TABLE    = '6b37d46e000417a1cc9b';                     // <-- your Table ID (shown next to Kem_store, e.g. 6b37d46e000417a1cc9b)
-var AW_ROW_ID   = 'main';
+var NEON_CONN  = 'postgresql://YOUR_USER:YOUR_PASSWORD@YOUR_HOST.neon.tech/neondb?sslmode=require'; // <-- paste your Neon connection string here
+var NEON_TABLE = 'kem_store'; // table created in Neon SQL Editor (see NEON_SETUP.md)
+var NEON_ROW_ID = 'main';
 
-function awBase(){
-  var e = (AW_ENDPOINT || '').replace(/\/+$/, '');
-  return /\/v1$/i.test(e) ? e : e + '/v1';
+function neonReady(){
+  return NEON_CONN && NEON_CONN.indexOf('YOUR_USER') < 0 && /^postgres(ql)?:\/\//i.test(NEON_CONN);
 }
-function awReady(){
-  return AW_PROJECT && AW_PROJECT.indexOf('YOUR_') < 0
-    && AW_DATABASE && AW_DATABASE.indexOf('YOUR_') < 0
-    && AW_TABLE && AW_TABLE.indexOf('YOUR_') < 0
-    && /^https?:\/\//i.test(AW_ENDPOINT);
+function neonEndpoint(){
+  // from postgresql://user:pass@HOST/dbname... -> https://HOST/sql
+  var m = NEON_CONN.match(/^postgres(?:ql)?:\/\/[^@]*@([^\/?]+)/i);
+  return m ? 'https://' + m[1] + '/sql' : '';
 }
-function awFetch(path, opts){
-  if (!awReady()) return Promise.reject(new Error('Appwrite credentials not set in code'));
-  opts = opts || {};
-  return fetch(awBase() + path, {
-    method: opts.method || 'GET',
-    headers: {'X-Appwrite-Project': AW_PROJECT, 'Content-Type': 'application/json'},
-    credentials: 'omit',
-    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined
+function neonQuery(query, params){
+  if (!neonReady()) return Promise.reject(new Error('Neon connection string not set in code'));
+  return fetch(neonEndpoint(), {
+    method: 'POST',
+    headers: {
+      'Neon-Connection-String': NEON_CONN,
+      'Neon-Raw-Text-Output': 'true',
+      'Neon-Array-Mode': 'true',
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({query: query, params: params || []})
   }).then(function(r){
     return r.text().then(function(t){
       var j = {};
@@ -3662,75 +3661,74 @@ function awFetch(path, opts){
     });
   });
 }
-function awDocPath(){
-  // Appwrite TablesDB (new console: Tables / Columns / Rows)
-  return '/tablesdb/' + encodeURIComponent(AW_DATABASE)
-    + '/tables/' + encodeURIComponent(AW_TABLE)
-    + '/rows/' + encodeURIComponent(AW_ROW_ID);
-}
 function syncBadge(text, cls){
   var pill = document.getElementById('syncPill');
   var txt = document.getElementById('syncText');
   if (pill) { pill.textContent = text; pill.className = 'pill ' + (cls || ''); }
   if (txt) txt.textContent = 'Sync: ' + text.toLowerCase();
 }
-function awLoadCloud(){
-  if (!awReady()) { syncBadge('Not configured','warn'); return Promise.resolve(); }
+function neonLoadCloud(){
+  if (!neonReady()) { syncBadge('Not configured','warn'); return Promise.resolve(); }
   syncBadge('Loading…','info');
-  return awFetch(awDocPath()).catch(function(e){ if (e.status === 404) return null; throw e; })
-    .then(function(doc){
-      if (doc && doc.payload) {
+  return neonQuery('SELECT payload FROM ' + NEON_TABLE + ' WHERE id = $1', [NEON_ROW_ID])
+    .then(function(j){
+      var payload = j.rows && j.rows[0] && j.rows[0][0];
+      if (payload) {
         try {
-          db = normData(JSON.parse(doc.payload));
+          db = normData(JSON.parse(payload));
           save(true);
           renderAll();
         } catch(e){ throw new Error('Saved cloud data is corrupted'); }
         syncBadge('Cloud synced','ok');
         return db;
       }
-      return awPushCloud(true);
+      return neonPushCloud(true);
     }).catch(function(err){
       syncBadge('Offline','warn');
       throw err;
     });
 }
-function awPushCloud(silent){
-  if (!awReady()) { syncBadge('Not configured','warn'); return Promise.resolve(); }
+function neonPushCloud(silent){
+  if (!neonReady()) { syncBadge('Not configured','warn'); return Promise.resolve(); }
   var payload = JSON.stringify(db);
-  if (payload.length > 990000) {
+  if (payload.length > 10000000) {
     syncBadge('Too big','bad');
-    if (!silent) toast('Data too large for this Appwrite attribute — increase payload size to 1000000+','bad');
+    if (!silent) toast('Data too large — reduce backups/history','bad');
     return Promise.resolve();
   }
   syncBadge('Saving…','info');
-  return awFetch(awDocPath(), {method: 'PUT', body: {payload: payload}})
-    .then(function(){ syncBadge('Cloud synced','ok'); })
-    .catch(function(err){
+  return neonQuery(
+    'INSERT INTO ' + NEON_TABLE + ' (id, payload) VALUES ($1, $2) '
+    + 'ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = now()',
+    [NEON_ROW_ID, payload]
+  ).then(function(){ syncBadge('Cloud synced','ok'); })
+   .catch(function(err){
       syncBadge('Offline','warn');
       if (!silent) toast('Cloud save failed — saved locally: ' + err.message, 'bad');
-    });
+   });
 }
 function scheduleSync(){
-  if (!awReady()) return;
+  if (!neonReady()) return;
   if (syncTimer) clearTimeout(syncTimer);
-  syncTimer = setTimeout(function(){ awPushCloud(true); }, 800);
+  syncTimer = setTimeout(function(){ neonPushCloud(true); }, 800);
 }
-function manualSync(){ awSyncNow(); }
-function awSyncNow(){
-  if (!awReady()) { toast('Set Appwrite credentials in the code first','warn'); return; }
-  awPushCloud(false).then(function(){ toast('Synced to Appwrite','good'); });
+function manualSync(){ neonSyncNow(); }
+function neonSyncNow(){
+  if (!neonReady()) { toast('Set Neon connection string in the code first','warn'); return; }
+  neonPushCloud(false).then(function(){ toast('Synced to Neon','good'); });
 }
-function awPullNow(){
-  if (!awReady()) { toast('Set Appwrite credentials in the code first','warn'); return; }
-  if (!confirm('Load data from Appwrite? This replaces the data on this device.')) return;
-  awLoadCloud().then(function(){ toast('Loaded from cloud','good'); })
+function neonPullNow(){
+  if (!neonReady()) { toast('Set Neon connection string in the code first','warn'); return; }
+  if (!confirm('Load data from Neon? This replaces the data on this device.')) return;
+  neonLoadCloud().then(function(){ toast('Loaded from cloud','good'); })
     .catch(function(err){ toast('Cloud unavailable: ' + err.message,'bad'); });
 }
+function openSync(){ goTab('settings'); }
 function bootApp(){
   var inf = document.getElementById('awInfo');
-  if (inf) inf.textContent = awReady() ? awBase() : 'Not configured';
-  if (awReady()) {
-    awLoadCloud().catch(function(){ /* stay offline with local data */ });
+  if (inf) inf.textContent = neonReady() ? neonEndpoint() : 'Not configured';
+  if (neonReady()) {
+    neonLoadCloud().catch(function(){ /* stay offline with local data */ });
   } else {
     syncBadge('Not configured','warn');
   }
