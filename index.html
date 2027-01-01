@@ -902,6 +902,7 @@ table.tbl{width:100%;border-collapse:collapse;font-size:12.4px}
           <div class="inline">
             <button class="btn green sm" onclick="neonSyncNow()">Sync now</button>
             <button class="btn ghost sm" onclick="neonPullNow()">Load from cloud</button>
+            <button class="btn ghost sm" onclick="neonTest()">Test connection</button>
             <span class="muted" id="syncTestResult" style="font-size:12px"></span>
           </div>
         </div>
@@ -3625,7 +3626,7 @@ function saveFirm(){
 /* ============================================================
    NEON CLOUD STORAGE (no login, credentials in code)
    ============================================================ */
-var NEON_CONN  = "postgresql://neondb_owner:npg_mLdB6QcKUlF4@ep-patient-sunset-bo0d0nul-pooler.c-11.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require" ; // <-- paste your Neon connection string here
+var NEON_CONN  = 'postgresql://neondb_owner:npg_mLdB6QcKUlF4@ep-patient-sunset-bo0d0nul-pooler.c-11.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require'; // <-- paste your Neon connection string here
 var NEON_TABLE = 'kem_store'; // table created in Neon SQL Editor (see NEON_SETUP.md)
 var NEON_ROW_ID = 'main';
 
@@ -3704,18 +3705,35 @@ function neonPushCloud(silent){
   ).then(function(){ syncBadge('Cloud synced','ok'); })
    .catch(function(err){
       syncBadge('Offline','warn');
-      if (!silent) toast('Cloud save failed — saved locally: ' + err.message, 'bad');
+      if (!silent) toast('Cloud save failed (saved locally): ' + err.message + ' [' + neonEndpoint() + ']', 'bad');
+      throw err;
    });
 }
 function scheduleSync(){
   if (!neonReady()) return;
   if (syncTimer) clearTimeout(syncTimer);
-  syncTimer = setTimeout(function(){ neonPushCloud(true); }, 800);
+  syncTimer = setTimeout(function(){ neonPushCloud(true).catch(function(){}); }, 800);
 }
 function manualSync(){ neonSyncNow(); }
 function neonSyncNow(){
   if (!neonReady()) { toast('Set Neon connection string in the code first','warn'); return; }
-  neonPushCloud(false).then(function(){ toast('Synced to Neon','good'); });
+  neonPushCloud(false)
+    .then(function(){ toast('Synced to Neon','good'); })
+    .catch(function(){ /* error toast already shown by neonPushCloud */ });
+}
+function neonTest(){
+  var out = document.getElementById('syncTestResult');
+  if (!neonReady()) { if (out) out.textContent = 'Set Neon connection string in code first'; return; }
+  if (out) out.textContent = 'Testing ' + neonEndpoint() + ' …';
+  neonQuery('SELECT 1 AS ok', [])
+    .then(function(j){
+      if (out) { out.textContent = '✓ Connected to ' + neonEndpoint(); out.style.color = '#15803d'; }
+      toast('Neon connection OK','good');
+    })
+    .catch(function(err){
+      if (out) { out.textContent = '✕ ' + err.message + ' (' + neonEndpoint() + ')'; out.style.color = '#b3261e'; }
+      toast('Neon test failed: ' + err.message,'bad');
+    });
 }
 function neonPullNow(){
   if (!neonReady()) { toast('Set Neon connection string in the code first','warn'); return; }
